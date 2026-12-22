@@ -116,7 +116,7 @@ class ConnectivityMethod(metaclass=ABCMeta):
     def postproc(self):
         """
         Post-process the connectivity matrix.
-        Optional Fisher z-transformation, z-standardization, diagonal setting, and lower triangle extraction.
+        Optional Fisher z-transformation, diagonal setting, and lower triangle extraction.
 
         Returns
         -------
@@ -144,11 +144,10 @@ class ConnectivityMethod(metaclass=ABCMeta):
 
         # Get lower triangle to save space
         if self.tril:
+            mask = np.tril(np.ones(dfc.shape[:2], dtype=bool), k=-1) # based on position, so edges with value 0 are kept
             if len(dfc.shape) == 3:
-                mask = np.tril(dfc[:, :, 0], k=-1) != 0
                 dfc = np.array([matrix_2d[mask] for matrix_2d in dfc.transpose(2, 0, 1)])
             else:
-                mask = np.tril(dfc, k=-1) != 0
                 dfc = dfc[mask]
 
         return dfc
@@ -169,7 +168,7 @@ class SlidingWindow(ConnectivityMethod):
     time_series : np.ndarray
         The input time series data.
     windowsize : int, optional
-        Size of the sliding window. Default is 29.
+        Size of the sliding window. Must be at least 3. Default is 29.
     stepsize : int, optional
         Step size for sliding the window. Default is 1.
     shape : {'rectangular', 'gaussian', 'hamming'}, optional
@@ -201,11 +200,11 @@ class SlidingWindow(ConnectivityMethod):
         self.shape = shape
         self.std = std
 
+        if not 3 <= self.windowsize <= self.T:
+            raise ValueError("windowsize must be >= 3 and not larger than the time series")
+
         self.N_estimates = (self.T - self.windowsize) // self.stepsize + 1 # N possible estimates given the window and step size
         self.dfc = np.full((self.P,self.P, self.N_estimates), np.nan)
-
-        if not self.windowsize <= self.T:
-            raise ValueError("windowsize is larger than time series")
 
     def _weights(self):
         """
@@ -237,14 +236,15 @@ class SlidingWindow(ConnectivityMethod):
     def centers(self):
         """
         Calculate the central index of each window so dynamic functional connectivity (dFC)
-        estimates can be related to the original time series.
+        estimates can be related to the original time series. For even window sizes, the sample
+        right of the middle is returned.
 
         Returns
         -------
         np.ndarray
             Central index of each window.
         """
-        centers = np.arange(self.windowsize // 2, self.T - self.windowsize // 2, self.stepsize)
+        centers = np.arange(self.N_estimates) * self.stepsize + self.windowsize // 2
         return centers
 
     def estimate(self):
@@ -275,7 +275,8 @@ class Jackknife(ConnectivityMethod):
     time_series : np.ndarray
         The input time series data.
     windowsize : int, optional
-        Size of the sliding window. Default is 1.
+        Size of the window that is left out. Should be short relative to the time series, and
+        at least 3 time points must remain. Default is 1.
     stepsize : int, optional
         Step size for sliding the window. Default is 1.
     diagonal : int, optional
@@ -285,11 +286,31 @@ class Jackknife(ConnectivityMethod):
     tril : bool, optional
         Whether to return only the lower triangle of the matrices. Default is False.
 
+    Notes
+    -----
+    Each estimate is the Pearson correlation of all time points outside the window, multiplied
+    by -1. The sign inversion corrects the direction of the fluctuations, but also inverts the
+    mean: estimates fluctuate around the negative static correlation.
+
+    The fluctuations are compressed. The degree of compression depends on the length of the time
+    series (T), the number of omitted time points (windowsize), and the temporal dependence of the
+    data. If the latter two are comparable, the standard deviation of the fluctuations scales with
+    approximately 1/T and their variance with 1/T^2.
+
+    Only the fluctuations over time are interpretable, not the absolute values. Raw estimates
+    should not be thresholded or used directly for graph measures. Z-standardising each edge
+    over time (after estimation) removes the inverted mean and the compression, but also the
+    static connectivity. Z-standardising the input time series has no effect.
+
     References
     ----------
     Richter CG, Thompson WH, Bosman CA, Fries P. A jackknife approach to quantifying single-trial
     correlation between covariance-based metrics undefined on a single-trial basis.
     https://doi.org/10.1016/j.neuroimage.2015.04.040
+
+    Thompson WH, Richter CG, Plavén-Sigray P, Fransson P. Simulations to benchmark time-varying
+    connectivity methods for fMRI. PLoS Comput Biol 14(5): e1006196.
+    https://doi.org/10.1371/journal.pcbi.1006196
     """
     name = "CONT Jackknife Correlation"
 
@@ -305,11 +326,11 @@ class Jackknife(ConnectivityMethod):
         self.windowsize = windowsize
         self.stepsize = stepsize
 
+        if self.windowsize < 1 or self.T - self.windowsize < 3:
+            raise ValueError("windowsize must be >= 1 and leave at least 3 time points for the correlation")
+
         self.N_estimates = (self.T - self.windowsize) // self.stepsize + 1 # N possible estimates given the window size
         self.dfc = np.full((self.P,self.P, self.N_estimates), np.nan)
-
-        if not self.windowsize <= self.T:
-            raise ValueError("windowsize is larger than time series")
 
     def _weights(self):
         """
@@ -331,14 +352,15 @@ class Jackknife(ConnectivityMethod):
     def centers(self):
         """
         Calculate the central index of each window so dynamic functional connectivity (dFC)
-        estimates can be related to the original time series.
+        estimates can be related to the original time series. For even window sizes, the sample
+        right of the middle is returned.
 
         Returns
         -------
         np.ndarray
             Central index of each window.
         """
-        centers = np.arange(self.windowsize // 2, self.T - self.windowsize // 2, self.stepsize)
+        centers = np.arange(self.N_estimates) * self.stepsize + self.windowsize // 2
         return centers
 
     def estimate(self):
@@ -463,7 +485,7 @@ class TemporalDerivatives(ConnectivityMethod):
     time_series : np.ndarray
         The input time series data.
     windowsize : int, optional
-        Size of the sliding window. Default is 7.
+        Size of the sliding window. Must be smaller than the number of time points. Default is 7.
     diagonal : int, optional
         Value to set on the diagonal of connectivity matrices. Default is 0.
     fisher_z : bool, optional
@@ -489,23 +511,24 @@ class TemporalDerivatives(ConnectivityMethod):
         super().__init__(time_series, diagonal, fisher_z, tril)
         self.windowsize = windowsize
 
+        if not 1 <= self.windowsize < self.T:
+            raise ValueError("windowsize must be >= 1 and smaller than the time series")
+
         self.N_estimates = self.T - self.windowsize
         self.dfc = np.full((self.P,self.P, self.N_estimates), np.nan)
-
-        if not self.windowsize <= self.T:
-            raise ValueError("windowsize is larger than time series")
 
     def centers(self):
         """
         Calculate the central index of each window so dynamic functional connectivity (dFC)
-        estimates can be related to the original time series.
+        estimates can be related to the original time series. Each derivative is assigned to the
+        later of its two time points. For even window sizes, the derivative right of the middle is used.
 
         Returns
         -------
         np.ndarray
             Central index of each window.
         """
-        centers = np.arange(self.windowsize // 2 + 1, self.T - self.windowsize // 2)
+        centers = np.arange(self.N_estimates) + self.windowsize // 2 + 1
         return centers
 
     def estimate(self):
